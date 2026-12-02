@@ -55,6 +55,7 @@ from app.services.auth_service import (
     InvalidCredentialsError,
     InactiveUserError,
 )
+from app.services.dashboard_service import DashboardService
 
 __all__ = [
     "PlanService",
@@ -94,4 +95,5 @@ __all__ = [
     "DuplicateUserError",
     "InvalidCredentialsError",
     "InactiveUserError",
+    "DashboardService",
 ]

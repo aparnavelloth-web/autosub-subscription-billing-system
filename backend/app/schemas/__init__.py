@@ -54,6 +54,13 @@ from app.schemas.user import (
     Token,
     TokenPayload,
 )
+from app.schemas.dashboard import (
+    RecentActivityItem,
+    DashboardSummaryResponse,
+    PlanRevenueItem,
+    RevenueByPlanResponse,
+    SubscriptionMetricsResponse,
+)
 
 __all__ = [
     "HealthCheckResponse",
@@ -109,4 +116,9 @@ __all__ = [
     "UserResponse",
     "Token",
     "TokenPayload",
+    "RecentActivityItem",
+    "DashboardSummaryResponse",
+    "PlanRevenueItem",
+    "RevenueByPlanResponse",
+    "SubscriptionMetricsResponse",
 ]
