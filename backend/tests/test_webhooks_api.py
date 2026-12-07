@@ -1083,3 +1083,292 @@ def test_webhook_payment_endpoint_invalid_payload_and_missing_reference(api_clie
     assert res_404.status_code == 404
 
 
+def test_direct_full_payment_refunded_webhook_default_amount_and_audit(api_client, db_session):
+    """
+    Verifies gateway-initiated full `payment_refunded` webhook with only transaction_reference
+    (no pre-existing PENDING PaymentRefund row and omitted amount):
+    - Resolves SUCCEEDED payment and creates PaymentRefund(status=SUCCEEDED) with generated REF-...
+    - Updates payment.refunded_amount, payment.status=REFUNDED, and payment.gateway_response
+    - Preserves Invoice.status=PAID and Invoice.amount_paid (net_collected_amount == 0.00)
+    - Writes payment_refund, payment, and webhook_event audit logs without fake invoice status logs
+    - Duplicate event_id replay never increments refunded_amount twice
+    """
+    _, _, invoice, payment = _seed_subscription_and_invoice(
+        db_session,
+        sub_status=SubscriptionStatus.ACTIVE,
+        invoice_total=Decimal("149.00"),
+        payment_status=PaymentStatus.SUCCEEDED,
+        payment_amount=Decimal("149.00"),
+    )
+    invoice.status = InvoiceStatus.PAID
+    invoice.amount_paid = Decimal("149.00")
+    invoice.paid_at = datetime.now(timezone.utc)
+    db_session.commit()
+
+    event_id = f"EVT-DIRFULL-{_uid()}"
+    raw = json.dumps(
+        {
+            "event_id": event_id,
+            "event_type": "payment_refunded",
+            "transaction_reference": payment.transaction_reference,
+            "currency": "USD",
+            "gateway_data": {"reason": "Customer requested full refund"},
+        }
+    ).encode("utf-8")
+    hdrs = _signed_headers(raw)
+
+    resp = api_client.post("/webhooks/payment", content=raw, headers=hdrs)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["processing_status"] == "processed"
+    assert body["duplicate"] is False
+    assert body["payment_id"] == payment.id
+    assert body["payment_status"] == "refunded"
+    assert body["refund_id"] is not None
+    assert body["refund_status"] == "succeeded"
+    assert body["invoice_id"] == invoice.id
+    assert body["invoice_status"] == "paid"
+
+    db_session.expire_all()
+    p_db = db_session.get(Payment, payment.id)
+    i_db = db_session.get(Invoice, invoice.id)
+    rf_db = db_session.get(PaymentRefund, body["refund_id"])
+
+    assert rf_db is not None
+    assert rf_db.refund_reference.startswith("REF-")
+    assert rf_db.amount == Decimal("149.00")
+    assert rf_db.status == RefundStatus.SUCCEEDED
+    assert rf_db.reason == "Customer requested full refund"
+
+    assert p_db.status == PaymentStatus.REFUNDED
+    assert p_db.refunded_amount == Decimal("149.00")
+    assert p_db.gateway_response["last_webhook_event_id"] == event_id
+    assert p_db.gateway_response["last_refund_reference"] == rf_db.refund_reference
+
+    assert i_db.status == InvoiceStatus.PAID
+    assert i_db.amount_paid == Decimal("149.00")
+    assert i_db.total_refunded_amount == Decimal("149.00")
+    assert i_db.net_collected_amount == Decimal("0.00")
+
+    # Audit logs: payment_refund.succeeded, payment.refunded_full, webhook.processed; no invoice status-change log
+    assert (
+        db_session.query(AuditLog)
+        .filter(AuditLog.entity_type == "payment_refund", AuditLog.entity_id == rf_db.id, AuditLog.action == "payment_refund.succeeded")
+        .count()
+        == 1
+    )
+    assert (
+        db_session.query(AuditLog)
+        .filter(AuditLog.entity_type == "payment", AuditLog.entity_id == payment.id, AuditLog.action == "payment.refunded_full")
+        .count()
+        == 1
+    )
+    assert (
+        db_session.query(AuditLog)
+        .filter(AuditLog.entity_type == "invoice", AuditLog.entity_id == invoice.id)
+        .count()
+        == 0
+    )
+
+    # Duplicate webhook delivery must replay idempotently without incrementing refunded_amount
+    dup_resp = api_client.post("/webhooks/payment", content=raw, headers=hdrs)
+    assert dup_resp.status_code == 200
+    assert dup_resp.json()["duplicate"] is True
+    assert dup_resp.json()["refund_id"] == rf_db.id
+    db_session.expire_all()
+    assert db_session.get(Payment, payment.id).refunded_amount == Decimal("149.00")
+    assert db_session.query(PaymentRefund).filter(PaymentRefund.payment_id == payment.id).count() == 1
+
+
+def test_direct_multiple_partial_payment_refunded_webhooks_and_dedup(api_client, db_session):
+    """
+    Verifies multiple partial `payment_refunded` webhooks arriving directly with transaction_reference:
+    - Partial refunds keep Payment.status=SUCCEEDED and Invoice.status=PAID
+    - Final partial refund settles remaining balance and transitions Payment.status=REFUNDED
+    - Duplicate refund_reference with a different event_id is ignored_stale and never double-refunds
+    """
+    _, _, invoice, payment = _seed_subscription_and_invoice(
+        db_session,
+        sub_status=SubscriptionStatus.ACTIVE,
+        invoice_total=Decimal("100.00"),
+        payment_status=PaymentStatus.SUCCEEDED,
+        payment_amount=Decimal("100.00"),
+    )
+    invoice.status = InvoiceStatus.PAID
+    invoice.amount_paid = Decimal("100.00")
+    invoice.paid_at = datetime.now(timezone.utc)
+    db_session.commit()
+
+    # 1. First partial direct refund: 30.00 with explicit refund_reference
+    ref1 = f"REF-PART1-{_uid()}"
+    raw1 = json.dumps(
+        {
+            "event_id": f"EVT-P1-{_uid()}",
+            "event_type": "payment_refunded",
+            "transaction_reference": payment.transaction_reference,
+            "refund_reference": ref1,
+            "amount": "30.00",
+            "currency": "USD",
+        }
+    ).encode("utf-8")
+    r1 = api_client.post("/webhooks/payment", content=raw1, headers=_signed_headers(raw1))
+    assert r1.status_code == 200
+    assert r1.json()["payment_status"] == "succeeded"
+    assert r1.json()["refund_status"] == "succeeded"
+    assert r1.json()["invoice_status"] == "paid"
+
+    db_session.expire_all()
+    p_after_1 = db_session.get(Payment, payment.id)
+    assert p_after_1.status == PaymentStatus.SUCCEEDED
+    assert p_after_1.refunded_amount == Decimal("30.00")
+
+    # Duplicate refund_reference arriving with a NEW event_id -> ignored_stale, no double increment
+    raw1_dup_ref = json.dumps(
+        {
+            "event_id": f"EVT-P1-DUPREF-{_uid()}",
+            "event_type": "payment_refunded",
+            "transaction_reference": payment.transaction_reference,
+            "refund_reference": ref1,
+            "amount": "30.00",
+            "currency": "USD",
+        }
+    ).encode("utf-8")
+    r1_dup = api_client.post("/webhooks/payment", content=raw1_dup_ref, headers=_signed_headers(raw1_dup_ref))
+    assert r1_dup.status_code == 200
+    assert r1_dup.json()["processing_status"] == "ignored_stale"
+    db_session.expire_all()
+    assert db_session.get(Payment, payment.id).refunded_amount == Decimal("30.00")
+
+    # 2. Second partial direct refund: 45.00 (transaction_reference only, no refund_reference)
+    raw2 = json.dumps(
+        {
+            "event_id": f"EVT-P2-{_uid()}",
+            "event_type": "payment_refunded",
+            "transaction_reference": payment.transaction_reference,
+            "amount": "45.00",
+            "currency": "USD",
+        }
+    ).encode("utf-8")
+    r2 = api_client.post("/webhooks/payment", content=raw2, headers=_signed_headers(raw2))
+    assert r2.status_code == 200
+    assert r2.json()["payment_status"] == "succeeded"
+    db_session.expire_all()
+    assert db_session.get(Payment, payment.id).refunded_amount == Decimal("75.00")
+
+    # 3. Third direct refund: omit amount -> defaults to remaining 25.00 -> Payment transitions to REFUNDED
+    raw3 = json.dumps(
+        {
+            "event_id": f"EVT-P3-{_uid()}",
+            "event_type": "payment_refunded",
+            "transaction_reference": payment.transaction_reference,
+            "currency": "USD",
+        }
+    ).encode("utf-8")
+    r3 = api_client.post("/webhooks/payment", content=raw3, headers=_signed_headers(raw3))
+    assert r3.status_code == 200
+    assert r3.json()["payment_status"] == "refunded"
+    assert r3.json()["invoice_status"] == "paid"
+
+    db_session.expire_all()
+    p_final = db_session.get(Payment, payment.id)
+    i_final = db_session.get(Invoice, invoice.id)
+    assert p_final.status == PaymentStatus.REFUNDED
+    assert p_final.refunded_amount == Decimal("100.00")
+    assert i_final.status == InvoiceStatus.PAID
+    assert i_final.amount_paid == Decimal("100.00")
+    assert i_final.net_collected_amount == Decimal("0.00")
+    assert db_session.query(PaymentRefund).filter(PaymentRefund.payment_id == payment.id).count() == 3
+
+
+def test_direct_payment_refunded_webhook_rejects_over_refund_invalid_sig_and_missing_txn(api_client, db_session):
+    """
+    Verifies error rejections for `payment_refunded` webhooks:
+    - Invalid HMAC signature -> 401
+    - Missing / non-existent transaction_reference -> 404
+    - Over-refund amount (> remaining refundable) -> 409 Conflict
+    - Refund webhook on already fully REFUNDED payment -> 409 Conflict
+    """
+    _, _, invoice, payment = _seed_subscription_and_invoice(
+        db_session,
+        sub_status=SubscriptionStatus.ACTIVE,
+        invoice_total=Decimal("80.00"),
+        payment_status=PaymentStatus.SUCCEEDED,
+        payment_amount=Decimal("80.00"),
+    )
+    invoice.status = InvoiceStatus.PAID
+    invoice.amount_paid = Decimal("80.00")
+    invoice.paid_at = datetime.now(timezone.utc)
+    db_session.commit()
+
+    # 1. Invalid signature -> 401
+    raw_bad = json.dumps(
+        {
+            "event_id": f"EVT-BADSIG-{_uid()}",
+            "event_type": "payment_refunded",
+            "transaction_reference": payment.transaction_reference,
+            "amount": "20.00",
+        }
+    ).encode("utf-8")
+    res_401 = api_client.post(
+        "/webhooks/payment",
+        content=raw_bad,
+        headers=_signed_headers(raw_bad, secret="wrong_secret"),
+    )
+    assert res_401.status_code == 401
+
+    # 2. Missing / non-existent transaction_reference -> 404
+    raw_404 = json.dumps(
+        {
+            "event_id": f"EVT-NOTXN-{_uid()}",
+            "event_type": "payment_refunded",
+            "transaction_reference": "TXN-DOES-NOT-EXIST",
+            "amount": "20.00",
+        }
+    ).encode("utf-8")
+    res_404 = api_client.post("/webhooks/payment", content=raw_404, headers=_signed_headers(raw_404))
+    assert res_404.status_code == 404
+
+    # 3. Over-refund amount (90.00 > 80.00) -> 409 Conflict, payment unchanged
+    raw_over = json.dumps(
+        {
+            "event_id": f"EVT-OVER-{_uid()}",
+            "event_type": "payment_refunded",
+            "transaction_reference": payment.transaction_reference,
+            "amount": "90.00",
+            "currency": "USD",
+        }
+    ).encode("utf-8")
+    res_409 = api_client.post("/webhooks/payment", content=raw_over, headers=_signed_headers(raw_over))
+    assert res_409.status_code == 409
+    db_session.expire_all()
+    assert db_session.get(Payment, payment.id).refunded_amount == Decimal("0.00")
+    assert db_session.get(Payment, payment.id).status == PaymentStatus.SUCCEEDED
+
+    # 4. Settle valid full refund (80.00), then attempt another refund -> 409 Conflict
+    raw_full = json.dumps(
+        {
+            "event_id": f"EVT-FULL-{_uid()}",
+            "event_type": "payment_refunded",
+            "transaction_reference": payment.transaction_reference,
+            "amount": "80.00",
+            "currency": "USD",
+        }
+    ).encode("utf-8")
+    assert api_client.post("/webhooks/payment", content=raw_full, headers=_signed_headers(raw_full)).status_code == 200
+
+    raw_extra = json.dumps(
+        {
+            "event_id": f"EVT-EXTRA-{_uid()}",
+            "event_type": "payment_refunded",
+            "transaction_reference": payment.transaction_reference,
+            "amount": "10.00",
+            "currency": "USD",
+        }
+    ).encode("utf-8")
+    res_extra_409 = api_client.post("/webhooks/payment", content=raw_extra, headers=_signed_headers(raw_extra))
+    assert res_extra_409.status_code == 409
+    db_session.expire_all()
+    assert db_session.get(Payment, payment.id).refunded_amount == Decimal("80.00")
+
+
+

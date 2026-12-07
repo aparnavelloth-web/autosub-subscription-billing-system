@@ -901,17 +901,33 @@ def _build_duplicate_webhook_response(db: Session, existing: WebhookEvent) -> We
     if (
         existing.event_type.startswith("refund.")
         or existing.event_type == MockWebhookEventType.PAYMENT_REFUNDED.value
-    ) and isinstance(existing.payload, dict):
-        refund_ref = existing.payload.get("refund_reference")
-        if refund_ref:
-            refund_obj = (
-                db.query(PaymentRefund)
-                .filter(PaymentRefund.refund_reference == refund_ref)
+    ):
+        refund_obj = None
+        if isinstance(existing.payload, dict):
+            refund_ref = existing.payload.get("refund_reference")
+            if refund_ref:
+                refund_obj = (
+                    db.query(PaymentRefund)
+                    .filter(PaymentRefund.refund_reference == refund_ref)
+                    .first()
+                )
+        if refund_obj is None:
+            wh_audit = (
+                db.query(AuditLog)
+                .filter(
+                    AuditLog.entity_type == "webhook_event",
+                    AuditLog.entity_id == existing.id,
+                )
+                .order_by(AuditLog.id.desc())
                 .first()
             )
-            if refund_obj is not None:
-                refund_id = refund_obj.id
-                refund_status = refund_obj.status
+            if wh_audit is not None and isinstance(wh_audit.new_values, dict):
+                logged_refund_id = wh_audit.new_values.get("refund_id")
+                if logged_refund_id is not None:
+                    refund_obj = db.get(PaymentRefund, logged_refund_id)
+        if refund_obj is not None:
+            refund_id = refund_obj.id
+            refund_status = refund_obj.status
 
     return WebhookProcessResponse(
         event_id=existing.event_id,
@@ -1433,6 +1449,340 @@ class WebhookService:
         raise InvalidPaymentOperationError(f"Unsupported webhook event_type '{payload.event_type}'.")
 
     @staticmethod
+    def _settle_refund_and_record_webhook(
+        *,
+        db: Session,
+        payload: MockWebhookPayload,
+        raw_payload_dict: Dict[str, Any],
+        invoice: Invoice,
+        payment: Payment,
+        refund: PaymentRefund,
+        old_refund: Optional[Dict[str, Any]],
+        new_refunded_total: Decimal,
+        is_direct_webhook: bool,
+        actor: str,
+        ip_address: Optional[str],
+        now: datetime,
+    ) -> WebhookProcessResponse:
+        """
+        Shared atomic settlement helper for refund webhooks:
+        updates Payment.refunded_amount/status/gateway_response, preserves historical
+        Invoice.status='paid' and Invoice.amount_paid, persists WebhookEvent, and logs
+        PaymentRefund, Payment, and WebhookEvent audit records.
+        """
+        old_payment = _serialize_payment(payment)
+
+        payment.refunded_amount = new_refunded_total
+        is_full = payment.refunded_amount == payment.amount
+        if is_full:
+            payment.status = PaymentStatus.REFUNDED
+            payment_action = "payment.refunded_full"
+            refund_kind = "full"
+        else:
+            # Partial refunds retain Payment.status = SUCCEEDED
+            payment_action = "payment.refunded_partial"
+            refund_kind = "partial"
+
+        payment.gateway_response = {
+            **(payment.gateway_response or {}),
+            "last_webhook_event_id": payload.event_id,
+            "last_webhook_type": payload.event_type.value,
+            "last_refund_reference": refund.refund_reference,
+            "refunded_amount": str(payment.refunded_amount),
+            "last_refunded_at": now.isoformat(),
+        }
+
+        event_rec = WebhookEvent(
+            event_id=payload.event_id,
+            gateway=MockPaymentGateway.GATEWAY_NAME,
+            event_type=payload.event_type.value,
+            payment_id=payment.id,
+            transaction_reference=payment.transaction_reference,
+            signature_verified=True,
+            processing_status="processed",
+            payload=raw_payload_dict,
+            processed_at=now,
+        )
+        db.add(event_rec)
+
+        try:
+            db.flush()
+            refund_desc = (
+                f"Created and settled direct {refund_kind} refund '{refund.refund_reference}' "
+                f"({refund.amount} {refund.currency}) via webhook '{payload.event_id}'."
+                if is_direct_webhook
+                else (
+                    f"Settled pending {refund_kind} refund '{refund.refund_reference}' "
+                    f"via webhook '{payload.event_id}'."
+                )
+            )
+            db.add_all(
+                [
+                    AuditLog(
+                        entity_type="payment_refund",
+                        entity_id=refund.id,
+                        action="payment_refund.succeeded",
+                        actor=actor,
+                        customer_id=invoice.customer_id,
+                        old_values=old_refund,
+                        new_values=_serialize_refund(refund),
+                        ip_address=ip_address,
+                        description=refund_desc,
+                    ),
+                    AuditLog(
+                        entity_type="payment",
+                        entity_id=payment.id,
+                        action=payment_action,
+                        actor=actor,
+                        customer_id=invoice.customer_id,
+                        old_values=old_payment,
+                        new_values=_serialize_payment(payment),
+                        ip_address=ip_address,
+                        description=(
+                            f"Webhook {refund_kind} refund updated refunded_amount to "
+                            f"{payment.refunded_amount}/{payment.amount} {payment.currency}; "
+                            f"invoice.amount_paid preserved at {invoice.amount_paid}."
+                        ),
+                    ),
+                    AuditLog(
+                        entity_type="webhook_event",
+                        entity_id=event_rec.id,
+                        action="webhook.processed",
+                        actor=actor,
+                        customer_id=invoice.customer_id,
+                        old_values=None,
+                        new_values={
+                            "event_id": event_rec.event_id,
+                            "event_type": event_rec.event_type,
+                            "payment_id": payment.id,
+                            "refund_id": refund.id,
+                            "processing_status": "processed",
+                        },
+                        ip_address=ip_address,
+                        description=f"Processed webhook event '{event_rec.event_id}' ({event_rec.event_type}).",
+                    ),
+                ]
+            )
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            raced = (
+                db.query(WebhookEvent)
+                .filter(WebhookEvent.event_id == payload.event_id)
+                .first()
+            )
+            if raced is not None:
+                return _build_duplicate_webhook_response(db, raced)
+            raise
+
+        db.refresh(refund)
+        db.refresh(payment)
+        db.refresh(invoice)
+        return WebhookProcessResponse(
+            event_id=event_rec.event_id,
+            event_type=event_rec.event_type,
+            processing_status="processed",
+            duplicate=False,
+            payment_id=payment.id,
+            payment_status=payment.status,
+            refund_id=refund.id,
+            refund_status=refund.status,
+            invoice_id=invoice.id,
+            invoice_status=invoice.status,
+            message=f"Refund '{refund.refund_reference}' settled successfully.",
+        )
+
+    @staticmethod
+    def _process_direct_payment_refunded_webhook(
+        *,
+        db: Session,
+        payload: MockWebhookPayload,
+        raw_payload_dict: Dict[str, Any],
+        actor: str,
+        ip_address: Optional[str],
+        now: datetime,
+    ) -> WebhookProcessResponse:
+        """
+        Handles gateway-initiated `payment_refunded` webhooks arriving with a
+        `transaction_reference` when no pre-existing PENDING PaymentRefund record exists.
+        """
+        payment_meta = (
+            db.query(Payment.id, Payment.invoice_id)
+            .filter(Payment.transaction_reference == payload.transaction_reference)
+            .first()
+        )
+        if payment_meta is None:
+            target_ref = payload.transaction_reference or payload.refund_reference
+            return WebhookService._record_missing_target(
+                db=db,
+                payload=payload,
+                raw_payload_dict=raw_payload_dict,
+                target_ref=target_ref,
+                action="webhook.payment_not_found",
+                error_message=f"Payment with transaction_reference '{payload.transaction_reference}' not found.",
+                actor=actor,
+                ip_address=ip_address,
+                now=now,
+            )
+
+        target_payment_id, target_invoice_id = payment_meta
+
+        # Strict deadlock-free lock order: Invoice -> Payment
+        invoice = (
+            db.query(Invoice)
+            .filter(Invoice.id == target_invoice_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        payment = (
+            db.query(Payment)
+            .filter(Payment.id == target_payment_id)
+            .populate_existing()
+            .with_for_update()
+            .first()
+        )
+        if invoice is None or payment is None:
+            raise PaymentNotFoundError(
+                f"Payment for transaction_reference '{payload.transaction_reference}' not found."
+            )
+
+        existing_locked = (
+            db.query(WebhookEvent)
+            .filter(WebhookEvent.event_id == payload.event_id)
+            .first()
+        )
+        if existing_locked is not None:
+            return _build_duplicate_webhook_response(db, existing_locked)
+
+        # If caller supplied refund_reference and a concurrent tx created it, handle safely
+        if payload.refund_reference:
+            concurrent_refund = (
+                db.query(PaymentRefund)
+                .filter(PaymentRefund.refund_reference == payload.refund_reference)
+                .with_for_update()
+                .first()
+            )
+            if concurrent_refund is not None:
+                return WebhookService._record_ignored_stale(
+                    db=db,
+                    payload=payload,
+                    raw_payload_dict=raw_payload_dict,
+                    payment=payment,
+                    invoice=invoice,
+                    refund=concurrent_refund,
+                    actor=actor,
+                    ip_address=ip_address,
+                    now=now,
+                )
+
+        if payload.currency is not None and payload.currency != payment.currency:
+            return WebhookService._record_rejected_and_raise(
+                db=db,
+                payload=payload,
+                raw_payload_dict=raw_payload_dict,
+                payment=payment,
+                invoice=invoice,
+                actor=actor,
+                ip_address=ip_address,
+                now=now,
+                action="webhook.rejected_mismatch",
+                error_message=f"Webhook currency '{payload.currency}' does not match payment currency '{payment.currency}'.",
+                exc_cls=InvalidPaymentOperationError,
+            )
+
+        remaining_refundable = _quantize_money(payment.amount - payment.refunded_amount)
+        if payment.status != PaymentStatus.SUCCEEDED or remaining_refundable <= Decimal("0.00"):
+            return WebhookService._record_rejected_and_raise(
+                db=db,
+                payload=payload,
+                raw_payload_dict=raw_payload_dict,
+                payment=payment,
+                invoice=invoice,
+                actor=actor,
+                ip_address=ip_address,
+                now=now,
+                action="webhook.refund_conflict",
+                error_message=(
+                    f"Payment '{payment.transaction_reference}' cannot be refunded in '{payment.status.value}' status "
+                    f"with remaining_refundable={remaining_refundable}."
+                ),
+                exc_cls=WebhookConflictError,
+            )
+
+        refund_amount = (
+            _quantize_money(payload.amount)
+            if payload.amount is not None
+            else remaining_refundable
+        )
+        new_refunded_total = _quantize_money(payment.refunded_amount + refund_amount)
+        if refund_amount <= Decimal("0.00") or refund_amount > remaining_refundable or new_refunded_total > payment.amount:
+            return WebhookService._record_rejected_and_raise(
+                db=db,
+                payload=payload,
+                raw_payload_dict=raw_payload_dict,
+                payment=payment,
+                invoice=invoice,
+                actor=actor,
+                ip_address=ip_address,
+                now=now,
+                action="webhook.refund_conflict",
+                error_message=(
+                    f"Refund amount {refund_amount} {payment.currency} exceeds remaining refundable amount "
+                    f"{remaining_refundable} {payment.currency} for payment '{payment.transaction_reference}'."
+                ),
+                exc_cls=WebhookConflictError,
+            )
+
+        refund_ref = payload.refund_reference or MockPaymentGateway.generate_refund_reference()
+        gw_reason = (
+            payload.gateway_data.get("reason")
+            if isinstance(payload.gateway_data, dict)
+            else None
+        )
+        refund = PaymentRefund(
+            refund_reference=refund_ref,
+            idempotency_key=None,
+            payment_id=payment.id,
+            invoice_id=invoice.id,
+            customer_id=payment.customer_id,
+            amount=refund_amount,
+            currency=payment.currency,
+            status=RefundStatus.SUCCEEDED,
+            reason=gw_reason or "Refund processed via payment_refunded webhook",
+            gateway_response={
+                "gateway": MockPaymentGateway.GATEWAY_NAME,
+                "simulated": True,
+                "type": "refund",
+                "outcome": "succeeded",
+                "refund_reference": refund_ref,
+                "transaction_reference": payment.transaction_reference,
+                "last_webhook_event_id": payload.event_id,
+                "last_webhook_type": payload.event_type.value,
+                "settled_at": now.isoformat(),
+                **({"gateway_data": payload.gateway_data} if payload.gateway_data else {}),
+            },
+            refunded_at=now,
+        )
+        db.add(refund)
+        db.flush()
+
+        return WebhookService._settle_refund_and_record_webhook(
+            db=db,
+            payload=payload,
+            raw_payload_dict=raw_payload_dict,
+            invoice=invoice,
+            payment=payment,
+            refund=refund,
+            old_refund=None,
+            new_refunded_total=new_refunded_total,
+            is_direct_webhook=True,
+            actor=actor,
+            ip_address=ip_address,
+            now=now,
+        )
+
+    @staticmethod
     def _process_refund_webhook(
         *,
         db: Session,
@@ -1450,15 +1800,38 @@ class WebhookService:
                 .first()
             )
         elif payload.transaction_reference:
-            refund_meta = (
-                db.query(PaymentRefund.id, PaymentRefund.payment_id, PaymentRefund.invoice_id)
-                .join(Payment, Payment.id == PaymentRefund.payment_id)
-                .filter(Payment.transaction_reference == payload.transaction_reference)
-                .order_by(PaymentRefund.id.desc())
-                .first()
-            )
+            if payload.event_type == MockWebhookEventType.PAYMENT_REFUNDED:
+                # Prefer a pending refund waiting for webhook settlement; otherwise support direct payment_refunded
+                refund_meta = (
+                    db.query(PaymentRefund.id, PaymentRefund.payment_id, PaymentRefund.invoice_id)
+                    .join(Payment, Payment.id == PaymentRefund.payment_id)
+                    .filter(
+                        Payment.transaction_reference == payload.transaction_reference,
+                        PaymentRefund.status == RefundStatus.PENDING,
+                    )
+                    .order_by(PaymentRefund.id.desc())
+                    .first()
+                )
+            else:
+                refund_meta = (
+                    db.query(PaymentRefund.id, PaymentRefund.payment_id, PaymentRefund.invoice_id)
+                    .join(Payment, Payment.id == PaymentRefund.payment_id)
+                    .filter(Payment.transaction_reference == payload.transaction_reference)
+                    .order_by(PaymentRefund.id.desc())
+                    .first()
+                )
 
         if refund_meta is None:
+            if payload.event_type == MockWebhookEventType.PAYMENT_REFUNDED and payload.transaction_reference:
+                return WebhookService._process_direct_payment_refunded_webhook(
+                    db=db,
+                    payload=payload,
+                    raw_payload_dict=raw_payload_dict,
+                    actor=actor,
+                    ip_address=ip_address,
+                    now=now,
+                )
+
             target_ref = payload.refund_reference or payload.transaction_reference
             return WebhookService._record_missing_target(
                 db=db,
@@ -1583,7 +1956,6 @@ class WebhookService:
                     )
 
                 old_refund = _serialize_refund(refund)
-                old_payment = _serialize_payment(payment)
 
                 refund.status = RefundStatus.SUCCEEDED
                 refund.refunded_at = now
@@ -1595,109 +1967,19 @@ class WebhookService:
                     **({"gateway_data": payload.gateway_data} if payload.gateway_data else {}),
                 }
 
-                payment.refunded_amount = new_refunded_total
-                is_full = payment.refunded_amount == payment.amount
-                if is_full:
-                    payment.status = PaymentStatus.REFUNDED
-                    payment_action = "payment.refunded_full"
-                    refund_kind = "full"
-                else:
-                    # Partial refunds retain Payment.status = SUCCEEDED
-                    payment_action = "payment.refunded_partial"
-                    refund_kind = "partial"
-
-                event_rec = WebhookEvent(
-                    event_id=payload.event_id,
-                    gateway=MockPaymentGateway.GATEWAY_NAME,
-                    event_type=payload.event_type.value,
-                    payment_id=payment.id,
-                    transaction_reference=payment.transaction_reference,
-                    signature_verified=True,
-                    processing_status="processed",
-                    payload=raw_payload_dict,
-                    processed_at=now,
-                )
-                db.add(event_rec)
-
-                try:
-                    db.flush()
-                    db.add_all(
-                        [
-                            AuditLog(
-                                entity_type="payment_refund",
-                                entity_id=refund.id,
-                                action="payment_refund.succeeded",
-                                actor=actor,
-                                customer_id=invoice.customer_id,
-                                old_values=old_refund,
-                                new_values=_serialize_refund(refund),
-                                ip_address=ip_address,
-                                description=(
-                                    f"Settled pending {refund_kind} refund '{refund.refund_reference}' "
-                                    f"via webhook '{payload.event_id}'."
-                                ),
-                            ),
-                            AuditLog(
-                                entity_type="payment",
-                                entity_id=payment.id,
-                                action=payment_action,
-                                actor=actor,
-                                customer_id=invoice.customer_id,
-                                old_values=old_payment,
-                                new_values=_serialize_payment(payment),
-                                ip_address=ip_address,
-                                description=(
-                                    f"Webhook {refund_kind} refund updated refunded_amount to "
-                                    f"{payment.refunded_amount}/{payment.amount} {payment.currency}; "
-                                    f"invoice.amount_paid preserved at {invoice.amount_paid}."
-                                ),
-                            ),
-                            AuditLog(
-                                entity_type="webhook_event",
-                                entity_id=event_rec.id,
-                                action="webhook.processed",
-                                actor=actor,
-                                customer_id=invoice.customer_id,
-                                old_values=None,
-                                new_values={
-                                    "event_id": event_rec.event_id,
-                                    "event_type": event_rec.event_type,
-                                    "payment_id": payment.id,
-                                    "refund_id": refund.id,
-                                    "processing_status": "processed",
-                                },
-                                ip_address=ip_address,
-                                description=f"Processed webhook event '{event_rec.event_id}' ({event_rec.event_type}).",
-                            ),
-                        ]
-                    )
-                    db.commit()
-                except IntegrityError:
-                    db.rollback()
-                    raced = (
-                        db.query(WebhookEvent)
-                        .filter(WebhookEvent.event_id == payload.event_id)
-                        .first()
-                    )
-                    if raced is not None:
-                        return _build_duplicate_webhook_response(db, raced)
-                    raise
-
-                db.refresh(refund)
-                db.refresh(payment)
-                db.refresh(invoice)
-                return WebhookProcessResponse(
-                    event_id=event_rec.event_id,
-                    event_type=event_rec.event_type,
-                    processing_status="processed",
-                    duplicate=False,
-                    payment_id=payment.id,
-                    payment_status=payment.status,
-                    refund_id=refund.id,
-                    refund_status=refund.status,
-                    invoice_id=invoice.id,
-                    invoice_status=invoice.status,
-                    message=f"Refund '{refund.refund_reference}' settled successfully.",
+                return WebhookService._settle_refund_and_record_webhook(
+                    db=db,
+                    payload=payload,
+                    raw_payload_dict=raw_payload_dict,
+                    invoice=invoice,
+                    payment=payment,
+                    refund=refund,
+                    old_refund=old_refund,
+                    new_refunded_total=new_refunded_total,
+                    is_direct_webhook=False,
+                    actor=actor,
+                    ip_address=ip_address,
+                    now=now,
                 )
 
             return WebhookService._record_ignored_stale(

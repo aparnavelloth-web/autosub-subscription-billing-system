@@ -34,8 +34,8 @@ router = APIRouter()
     summary="Receive Mock Payment Gateway Webhook",
     description=(
         "Verifies HMAC-SHA256 `X-Mock-Signature` (`t=<unix_ts>,v1=<hex_hmac>`) against exact raw "
-        "request bytes and idempotently processes `payment.succeeded`, `payment.failed`, "
-        "`refund.succeeded`, or `refund.failed` events."
+        "request bytes and idempotently processes `payment_success`, `payment_failed`, "
+        "`payment_refunded`, `payment.succeeded`, `payment.failed`, `refund.succeeded`, or `refund.failed` events."
     ),
 )
 async def handle_mock_payment_webhook(
@@ -69,7 +69,7 @@ async def handle_mock_payment_webhook(
         ) from exc
     except ValidationError as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=jsonable_encoder(exc.errors()),
         ) from exc
     except ValueError as exc:
